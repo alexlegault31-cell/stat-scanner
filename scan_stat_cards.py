@@ -19,6 +19,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from concurrent.futures import ProcessPoolExecutor, wait
 from multiprocessing import Pool, cpu_count
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -177,6 +178,61 @@ def _parse_one(path: str):
     return r
 
 
+def _kill_pool(ex):
+    """Stop a process pool right now, including workers that are stuck or half-dead."""
+    for p in list((getattr(ex, "_processes", None) or {}).values()):
+        try:
+            p.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        ex.shutdown(wait=False, cancel_futures=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+FAILED = {"valid": False, "problems": ["could not be read: the reader crashed or took too long on this picture"], "totals": {}}
+
+
+class Reader:
+    """Reads pictures in worker processes. A worker that dies or hangs on one bad picture can no longer freeze the whole
+    scan: the batch gets a time limit, and the pictures that did not finish are retried one at a time."""
+
+    def __init__(self, workers):
+        self.n = max(1, workers)
+        self.ex = ProcessPoolExecutor(self.n, initializer=_limit_memory)
+
+    def _reset(self):
+        _kill_pool(self.ex)
+        self.ex = ProcessPoolExecutor(self.n, initializer=_limit_memory)
+
+    def read(self, paths):
+        futs = [self.ex.submit(_parse_one, p) for p in paths]
+        wait(futs, timeout=60 + 8 * len(paths) / self.n)
+        out = []
+        redo = []
+        for i, f in enumerate(futs):
+            try:
+                out.append(f.result(timeout=0) if f.done() else None)
+            except Exception:  # noqa: BLE001  (BrokenProcessPool etc.)
+                out.append(None)
+            if out[-1] is None:
+                redo.append(i)
+        if redo:
+            self._reset()
+            print(f"  (retrying {len(redo)} picture(s) one at a time)", flush=True)
+            for i in redo:
+                try:
+                    out[i] = self.ex.submit(_parse_one, paths[i]).result(timeout=90)
+                except Exception:  # noqa: BLE001
+                    out[i] = dict(FAILED)
+                    self._reset()
+        return out
+
+    def close(self):
+        _kill_pool(self.ex)
+
+
 def build_output(state, snapper, args):
     """Newest card per player per season -> the file for the website. Called every batch, so a crash loses little."""
     latest: dict[tuple, dict] = {}
@@ -274,32 +330,37 @@ def main():
     import signal
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("Time limit reached: saving what was read so far."))
     keep = bool(args.folder) or args.keep_images
-    BATCH = 150
+    BATCH = 80
     print(f"Reading {len(work)} image(s) with {args.workers} worker(s)...", flush=True)
     t0, done = time.time(), 0
     try:
-        with Pool(args.workers, initializer=_limit_memory) as pool, ThreadPoolExecutor(4) as ex:
-            for i in range(0, len(work), BATCH):
-                batch = work[i:i + BATCH]
-                ready = [w for w, ok in zip(batch, ex.map(fetch, batch)) if ok] if not args.folder else batch
-                for (cid, path, meta, _u), res in zip(ready, pool.imap(_parse_one, [w[1] for w in ready], chunksize=2)):
-                    if res.get("fatal"):
-                        sys.exit(res["fatal"])
-                    card = dict(meta)
-                    card.update({k: res.get(k) for k in ("name", "team", "season", "totals", "sums", "rows_valid", "problems", "valid")})
-                    card["is_card"] = bool(res.get("totals")) and bool(res.get("name"))
-                    state["cards"][cid] = card
-                    done += 1
-                if not keep:
-                    for w in ready:
-                        try:
-                            os.remove(w[1])
-                        except OSError:
-                            pass
-                json.dump(state, open(state_path, "w", encoding="utf-8"))
-                if (i // BATCH) % 3 == 2:
-                    build_output(state, snapper, args)      # partial results file, in case the run is cut off
-                print(f"  {done}/{len(work)} read  ({(time.time() - t0) / max(done, 1):.2f}s each)", flush=True)
+        reader = Reader(args.workers)
+        try:
+            with ThreadPoolExecutor(4) as ex:
+                for i in range(0, len(work), BATCH):
+                    batch = work[i:i + BATCH]
+                    ready = [w for w, ok in zip(batch, ex.map(fetch, batch)) if ok] if not args.folder else batch
+                    results = reader.read([w[1] for w in ready])
+                    for (cid, path, meta, _u), res in zip(ready, results):
+                        if res.get("fatal"):
+                            sys.exit(res["fatal"])
+                        card = dict(meta)
+                        card.update({k: res.get(k) for k in ("name", "team", "season", "totals", "sums", "rows_valid", "problems", "valid")})
+                        card["is_card"] = bool(res.get("totals")) and bool(res.get("name"))
+                        state["cards"][cid] = card
+                        done += 1
+                    if not keep:
+                        for w in ready:
+                            try:
+                                os.remove(w[1])
+                            except OSError:
+                                pass
+                    json.dump(state, open(state_path, "w", encoding="utf-8"))
+                    if (i // BATCH) % 3 == 2:
+                        build_output(state, snapper, args)      # partial results file, in case the run is cut off
+                    print(f"  {done}/{len(work)} read  ({(time.time() - t0) / max(done, 1):.2f}s each)", flush=True)
+        finally:
+            reader.close()
     finally:
         json.dump(state, open(state_path, "w", encoding="utf-8"))
         build_output(state, snapper, args)      # always leave a results file, even if stopped early
