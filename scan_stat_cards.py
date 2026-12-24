@@ -214,6 +214,7 @@ def main():
     ap.add_argument("--work", default=os.path.join(HERE, "scan_work"), help="folder for saved images and progress")
     ap.add_argument("--workers", type=int, default=max(1, cpu_count() - 1), help="how many images to read at once")
     ap.add_argument("--max-messages", type=int, default=0, help="stop after this many messages (0 = whole channel)")
+    ap.add_argument("--keep-images", action="store_true", help="keep the downloaded pictures (uses a lot of disk; only for --rescan later)")
     ap.add_argument("--rescan", action="store_true", help="read every saved image again (after the reader was improved)")
     args = ap.parse_args()
 
@@ -224,77 +225,81 @@ def main():
         state = json.load(open(state_path, encoding="utf-8"))
     snapper = NameSnapper(open(args.names, encoding="utf-8").read().splitlines()) if args.names else None
 
-    # 1) collect images to read -------------------------------------------------------------------------------
-    todo = []     # (card_id, path, meta)
+    # 1) list the images still to read ------------------------------------------------------------------------
+    img_dir = os.path.join(args.work, "images")
+    safe = lambda cid: os.path.join(img_dir, re.sub(r"[^0-9A-Za-z_.-]", "_", cid) + ".png")
+    work = []     # (card_id, local path, meta, download url or None)
     if args.folder:
         for fn in sorted(os.listdir(args.folder)):
             if fn.lower().endswith(IMG_EXT):
                 cid = "file:" + fn
                 if cid not in state["cards"] or args.rescan:
-                    todo.append((cid, os.path.join(args.folder, fn), {"file": fn, "posted_at": datetime.fromtimestamp(os.path.getmtime(os.path.join(args.folder, fn)), timezone.utc).isoformat(), "poster": {}}))
+                    p = os.path.join(args.folder, fn)
+                    work.append((cid, p, {"file": fn, "posted_at": datetime.fromtimestamp(os.path.getmtime(p), timezone.utc).isoformat(), "poster": {}}, None))
     else:
         if not args.channel or not args.token:
             sys.exit("Need --channel and a bot token (DISCORD_BOT_TOKEN). See README.txt, or use --folder to test.")
-        import requests
-        dl = requests.Session()
-        pending = []
         print("Reading the channel history...")
         for msg, atts in iter_attachments(args.token, args.channel, set(), args.max_messages):
             for a in atts:
                 cid = f"{msg['id']}:{a['id']}"
                 if cid in state["cards"] and not args.rescan:
                     continue
-                pending.append((cid, a, {"message_id": msg["id"], "posted_at": msg["timestamp"], "poster": poster_of(msg), "file": a.get("filename")}))
-            state["messages"][msg["id"]] = 1
-        print(f"\nFound {len(pending)} new image(s). Downloading...")
+                work.append((cid, safe(cid), {"message_id": msg["id"], "posted_at": msg["timestamp"], "poster": poster_of(msg), "file": a.get("filename")}, a["url"]))
+        if args.rescan:   # saved pictures (only exist if an earlier run used --keep-images)
+            have = {w[0] for w in work}
+            for cid, c in state["cards"].items():
+                if cid not in have and os.path.exists(safe(cid)):
+                    work.append((cid, safe(cid), {k: c.get(k) for k in ("message_id", "posted_at", "poster", "file")}, None))
+        print(f"\nFound {len(work)} image(s) to read.")
 
-        def fetch(item):
-            cid, a, meta = item
-            path = os.path.join(args.work, "images", re.sub(r"[^0-9A-Za-z_.-]", "_", cid) + ".png")
-            if not os.path.exists(path):
-                for _ in range(4):
-                    try:
-                        r = dl.get(a["url"], timeout=60)
-                        if r.status_code == 200:
-                            open(path, "wb").write(r.content)
-                            break
-                    except Exception:  # noqa: BLE001
-                        time.sleep(1.5)
-            return (cid, path, meta) if os.path.exists(path) else None
+    import requests
+    dl = requests.Session()
 
-        with ThreadPoolExecutor(4) as ex:
-            for n_dl, res in enumerate(ex.map(fetch, pending), 1):
-                if res:
-                    todo.append(res)
-                if n_dl % 100 == 0:
-                    print(f"  downloaded {n_dl}/{len(pending)}", flush=True)
-        if args.rescan:   # re-read saved images that no longer appear in new batches
-            for cid in list(state["cards"]):
-                if not any(t[0] == cid for t in todo):
-                    p = os.path.join(args.work, "images", re.sub(r"[^0-9A-Za-z_.-]", "_", cid) + ".png")
-                    if os.path.exists(p):
-                        todo.append((cid, p, {k: state["cards"][cid].get(k) for k in ("message_id", "posted_at", "poster", "file")}))
+    def fetch(item):
+        cid, path, meta, url = item
+        if os.path.exists(path):
+            return True
+        for _ in range(4):
+            try:
+                r = dl.get(url, timeout=60)
+                if r.status_code == 200:
+                    open(path, "wb").write(r.content)
+                    return True
+            except Exception:  # noqa: BLE001
+                time.sleep(1.5)
+        return False
 
-    # 2) read them ----------------------------------------------------------------------------------------------
-    print(f"Reading {len(todo)} image(s) with {args.workers} worker(s)...")
-    t0, done = time.time(), 0
+    # 2) download a small batch, read it, delete the pictures, repeat (so the disk never fills up) --------------------
     import signal
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("Time limit reached: saving what was read so far."))
+    keep = bool(args.folder) or args.keep_images
+    BATCH = 150
+    print(f"Reading {len(work)} image(s) with {args.workers} worker(s)...", flush=True)
+    t0, done = time.time(), 0
     try:
-        with Pool(args.workers, initializer=_limit_memory) as pool:
-            for (cid, path, meta), res in zip(todo, pool.imap(_parse_one, [t[1] for t in todo], chunksize=2)):
-                if res.get("fatal"):
-                    sys.exit(res["fatal"])
-                done += 1
-                card = dict(meta)
-                card.update({k: res.get(k) for k in ("name", "team", "season", "totals", "sums", "rows_valid", "problems", "valid")})
-                card["is_card"] = bool(res.get("totals")) and bool(res.get("name"))
-                state["cards"][cid] = card
-                if done % 25 == 0:
-                    json.dump(state, open(state_path, "w", encoding="utf-8"))
-                    if done % 100 == 0:
-                        build_output(state, snapper, args)      # partial results file, in case the run is cut off
-                    print(f"  {done}/{len(todo)} read  ({(time.time() - t0) / done:.1f}s each)", flush=True)
+        with Pool(args.workers, initializer=_limit_memory) as pool, ThreadPoolExecutor(4) as ex:
+            for i in range(0, len(work), BATCH):
+                batch = work[i:i + BATCH]
+                ready = [w for w, ok in zip(batch, ex.map(fetch, batch)) if ok] if not args.folder else batch
+                for (cid, path, meta, _u), res in zip(ready, pool.imap(_parse_one, [w[1] for w in ready], chunksize=2)):
+                    if res.get("fatal"):
+                        sys.exit(res["fatal"])
+                    card = dict(meta)
+                    card.update({k: res.get(k) for k in ("name", "team", "season", "totals", "sums", "rows_valid", "problems", "valid")})
+                    card["is_card"] = bool(res.get("totals")) and bool(res.get("name"))
+                    state["cards"][cid] = card
+                    done += 1
+                if not keep:
+                    for w in ready:
+                        try:
+                            os.remove(w[1])
+                        except OSError:
+                            pass
+                json.dump(state, open(state_path, "w", encoding="utf-8"))
+                if (i // BATCH) % 3 == 2:
+                    build_output(state, snapper, args)      # partial results file, in case the run is cut off
+                print(f"  {done}/{len(work)} read  ({(time.time() - t0) / max(done, 1):.2f}s each)", flush=True)
     finally:
         json.dump(state, open(state_path, "w", encoding="utf-8"))
         build_output(state, snapper, args)      # always leave a results file, even if stopped early
