@@ -115,7 +115,7 @@ def iter_attachments(token, channel, seen_msgs, max_messages):
                     atts.append({"id": f"{m['id']}-embed", "filename": "embed.png", "url": u})
             yield m, atts
         before = batch[-1]["id"]
-        print(f"  ...looked at {got} messages", end="\r", flush=True)
+        print(f"  ...looked at {got} messages", flush=True)
         if max_messages and got >= max_messages:
             return
 
@@ -218,10 +218,12 @@ def main():
                         time.sleep(1.5)
             return (cid, path, meta) if os.path.exists(path) else None
 
-        with ThreadPoolExecutor(6) as ex:
-            for res in ex.map(fetch, pending):
+        with ThreadPoolExecutor(4) as ex:
+            for n_dl, res in enumerate(ex.map(fetch, pending), 1):
                 if res:
                     todo.append(res)
+                if n_dl % 100 == 0:
+                    print(f"  downloaded {n_dl}/{len(pending)}", flush=True)
         if args.rescan:   # re-read saved images that no longer appear in new batches
             for cid in list(state["cards"]):
                 if not any(t[0] == cid for t in todo):
@@ -232,21 +234,26 @@ def main():
     # 2) read them ----------------------------------------------------------------------------------------------
     print(f"Reading {len(todo)} image(s) with {args.workers} worker(s)...")
     t0, done = time.time(), 0
-    with Pool(args.workers) as pool:
-        for (cid, path, meta), res in zip(todo, pool.imap(_parse_one, [t[1] for t in todo], chunksize=2)):
-            if res.get("fatal"):
-                sys.exit(res["fatal"])
-            done += 1
-            card = dict(meta)
-            card.update({k: res.get(k) for k in ("name", "team", "season", "totals", "sums", "rows_valid", "problems", "valid")})
-            card["is_card"] = bool(res.get("totals")) and bool(res.get("name"))
-            state["cards"][cid] = card
-            if done % 25 == 0:
-                json.dump(state, open(state_path, "w", encoding="utf-8"))
-                if done % 100 == 0:
-                    build_output(state, snapper, args)      # partial results file, in case the run is cut off
-                print(f"  {done}/{len(todo)} read  ({(time.time() - t0) / done:.1f}s each)", flush=True)
-    json.dump(state, open(state_path, "w", encoding="utf-8"))
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("Time limit reached: saving what was read so far."))
+    try:
+        with Pool(args.workers) as pool:
+            for (cid, path, meta), res in zip(todo, pool.imap(_parse_one, [t[1] for t in todo], chunksize=2)):
+                if res.get("fatal"):
+                    sys.exit(res["fatal"])
+                done += 1
+                card = dict(meta)
+                card.update({k: res.get(k) for k in ("name", "team", "season", "totals", "sums", "rows_valid", "problems", "valid")})
+                card["is_card"] = bool(res.get("totals")) and bool(res.get("name"))
+                state["cards"][cid] = card
+                if done % 25 == 0:
+                    json.dump(state, open(state_path, "w", encoding="utf-8"))
+                    if done % 100 == 0:
+                        build_output(state, snapper, args)      # partial results file, in case the run is cut off
+                    print(f"  {done}/{len(todo)} read  ({(time.time() - t0) / done:.1f}s each)", flush=True)
+    finally:
+        json.dump(state, open(state_path, "w", encoding="utf-8"))
+        build_output(state, snapper, args)      # always leave a results file, even if stopped early
 
     # 3) final file ----------------------------------------------------------------------------------------------
     counts, latest = build_output(state, snapper, args)
