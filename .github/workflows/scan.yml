@@ -1,0 +1,35 @@
+name: Scan stat cards
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_messages:
+        description: "Messages to scan (0 = whole channel; use 300 for a test)"
+        default: "300"
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Tesseract and Python packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr
+          pip install -r requirements.txt
+      - name: Scan the channel
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+        run: |
+          NAMES=""
+          if [ -f gamertags.txt ]; then NAMES="--names gamertags.txt"; fi
+          python scan_stat_cards.py --channel "${{ secrets.STATS_CHANNEL_ID }}" $NAMES \
+            --max-messages "${{ github.event.inputs.max_messages }}" --workers 3 --out stat_cards.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stat_cards
+          path: stat_cards.json
