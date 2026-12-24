@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Reads every player stat-card image in your Discord stats channel and writes one file for the website.
+
+Run it on your own computer (see README.txt). It is free: no paid services, no AI. Safe to stop and run again --
+it remembers what it already read.
+
+  python scan_stat_cards.py --channel 123456789012345678 --names gamertags.txt
+
+The bot token is read from the DISCORD_BOT_TOKEN environment variable (or --token).
+To test on images saved in a folder instead of Discord:   python scan_stat_cards.py --folder my_cards/
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from multiprocessing import Pool, cpu_count
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+IMG_EXT = (".png", ".jpg", ".jpeg", ".webp")
+API = "https://discord.com/api/v10"
+
+
+def name_key(s: str) -> str:
+    return " ".join((s or "").split()).lower()
+
+
+def squash(s: str) -> str:
+    """Spelling used only to compare names: OCR mixes up I/l/1/| and O/0, and spaces. Punctuation is kept, so
+    'TorVechkin' and 'TorVechkin-' stay different people."""
+    s = (s or "").lower()
+    s = s.replace("|", "i").replace("l", "i").replace("1", "i").replace("0", "o")
+    return re.sub(r"\s+", "", s)
+
+
+class NameSnapper:
+    """Fix a name read from a card ONLY when it differs from a real gamertag by look-alike characters (I/l/1, O/0).
+    Anything else is left as read, so a changed EA is never silently merged into the old one."""
+
+    def __init__(self, names: list[str]):
+        self.exact = {name_key(n): n for n in names if n.strip()}
+        self.sq: dict[str, list[str]] = {}
+        for n in self.exact.values():
+            self.sq.setdefault(squash(n), []).append(n)
+
+    def snap(self, raw: str):
+        if not raw:
+            return raw, False
+        k = name_key(raw)
+        if k in self.exact:
+            return self.exact[k], False
+        cands = self.sq.get(squash(raw), [])
+        if len(cands) == 1:
+            return cands[0], True
+        return raw, False
+
+
+# ------------------------------------------------------------------------------------------------ Discord paging
+def discord_get(session, url, token, params=None):
+    import requests  # noqa: F401  (imported lazily so --folder works without it)
+    for attempt in range(8):
+        r = session.get(url, params=params, headers={"Authorization": f"Bot {token}"}, timeout=60)
+        if r.status_code == 429:
+            time.sleep(float(r.json().get("retry_after", 2)) + 0.5)
+            continue
+        if r.status_code == 403:
+            sys.exit("Discord says 403: the bot cannot see that channel. Give the bot 'View Channel' and 'Read Message History' there.")
+        if r.status_code == 401:
+            sys.exit("Discord says 401: the bot token is wrong.")
+        if r.status_code == 404:
+            sys.exit("Discord says 404: no such channel. Check the channel ID (and that the bot is in that server).")
+        r.raise_for_status()
+        return r.json()
+    sys.exit("Discord kept rate-limiting us; try again in a few minutes.")
+
+
+def poster_of(msg: dict) -> dict:
+    """Who 'posted' the card. If another bot made the picture in answer to a slash command, the person who typed the
+    command is in the interaction info; otherwise it's the message author."""
+    inter = (msg.get("interaction_metadata") or {}).get("user") or (msg.get("interaction") or {}).get("user")
+    if inter:
+        return {"id": str(inter.get("id")), "name": inter.get("global_name") or inter.get("username"), "via": "command"}
+    a = msg.get("author") or {}
+    return {"id": str(a.get("id")), "name": a.get("global_name") or a.get("username"), "via": "author", "bot": bool(a.get("bot"))}
+
+
+def iter_attachments(token, channel, seen_msgs, max_messages):
+    import requests
+    s = requests.Session()
+    before, got = None, 0
+    while True:
+        params = {"limit": 100}
+        if before:
+            params["before"] = before
+        batch = discord_get(s, f"{API}/channels/{channel}/messages", token, params)
+        if not batch:
+            return
+        for m in batch:
+            got += 1
+            if m["id"] in seen_msgs:
+                continue
+            atts = [a for a in m.get("attachments", []) if (a.get("filename", "").lower().endswith(IMG_EXT) or str(a.get("content_type", "")).startswith("image/"))]
+            for e in m.get("embeds", []):
+                u = (e.get("image") or {}).get("url")
+                if u:
+                    atts.append({"id": f"{m['id']}-embed", "filename": "embed.png", "url": u})
+            yield m, atts
+        before = batch[-1]["id"]
+        print(f"  ...looked at {got} messages", end="\r", flush=True)
+        if max_messages and got >= max_messages:
+            return
+
+
+# ------------------------------------------------------------------------------------------------------- parsing
+def _parse_one(path: str):
+    import cardreader
+    try:
+        r = cardreader.read_card(path)
+    except RuntimeError as e:     # Tesseract missing
+        return {"fatal": str(e)}
+    except Exception as e:        # noqa: BLE001 -- one bad image must not stop a 3-hour run
+        return {"valid": False, "problems": [f"crashed: {e}"], "totals": {}}
+    r.pop("rows", None)
+    return r
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--channel", help="Discord channel ID of the stats channel")
+    ap.add_argument("--token", default=os.environ.get("DISCORD_BOT_TOKEN"), help="bot token (or set DISCORD_BOT_TOKEN)")
+    ap.add_argument("--folder", help="read images from this folder instead of Discord (for testing)")
+    ap.add_argument("--names", help="text file of known gamertags (download it from the website) so misread names snap to real ones")
+    ap.add_argument("--out", default=os.path.join(HERE, "stat_cards.json"), help="file to upload to the website")
+    ap.add_argument("--work", default=os.path.join(HERE, "scan_work"), help="folder for saved images and progress")
+    ap.add_argument("--workers", type=int, default=max(1, cpu_count() - 1), help="how many images to read at once")
+    ap.add_argument("--max-messages", type=int, default=0, help="stop after this many messages (0 = whole channel)")
+    ap.add_argument("--rescan", action="store_true", help="read every saved image again (after the reader was improved)")
+    args = ap.parse_args()
+
+    os.makedirs(os.path.join(args.work, "images"), exist_ok=True)
+    state_path = os.path.join(args.work, "state.json")
+    state = {"messages": {}, "cards": {}}
+    if os.path.exists(state_path):
+        state = json.load(open(state_path, encoding="utf-8"))
+    snapper = NameSnapper(open(args.names, encoding="utf-8").read().splitlines()) if args.names else None
+
+    # 1) collect images to read -------------------------------------------------------------------------------
+    todo = []     # (card_id, path, meta)
+    if args.folder:
+        for fn in sorted(os.listdir(args.folder)):
+            if fn.lower().endswith(IMG_EXT):
+                cid = "file:" + fn
+                if cid not in state["cards"] or args.rescan:
+                    todo.append((cid, os.path.join(args.folder, fn), {"file": fn, "posted_at": datetime.fromtimestamp(os.path.getmtime(os.path.join(args.folder, fn)), timezone.utc).isoformat(), "poster": {}}))
+    else:
+        if not args.channel or not args.token:
+            sys.exit("Need --channel and a bot token (DISCORD_BOT_TOKEN). See README.txt, or use --folder to test.")
+        import requests
+        dl = requests.Session()
+        pending = []
+        print("Reading the channel history...")
+        for msg, atts in iter_attachments(args.token, args.channel, set(state["messages"]), args.max_messages):
+            for a in atts:
+                cid = f"{msg['id']}:{a['id']}"
+                if cid in state["cards"] and not args.rescan:
+                    continue
+                pending.append((cid, a, {"message_id": msg["id"], "posted_at": msg["timestamp"], "poster": poster_of(msg), "file": a.get("filename")}))
+            state["messages"][msg["id"]] = 1
+        print(f"\nFound {len(pending)} new image(s). Downloading...")
+
+        def fetch(item):
+            cid, a, meta = item
+            path = os.path.join(args.work, "images", re.sub(r"[^0-9A-Za-z_.-]", "_", cid) + ".png")
+            if not os.path.exists(path):
+                for _ in range(4):
+                    try:
+                        r = dl.get(a["url"], timeout=60)
+                        if r.status_code == 200:
+                            open(path, "wb").write(r.content)
+                            break
+                    except Exception:  # noqa: BLE001
+                        time.sleep(1.5)
+            return (cid, path, meta) if os.path.exists(path) else None
+
+        with ThreadPoolExecutor(6) as ex:
+            for res in ex.map(fetch, pending):
+                if res:
+                    todo.append(res)
+        if args.rescan:   # re-read saved images that no longer appear in new batches
+            for cid in list(state["cards"]):
+                if not any(t[0] == cid for t in todo):
+                    p = os.path.join(args.work, "images", re.sub(r"[^0-9A-Za-z_.-]", "_", cid) + ".png")
+                    if os.path.exists(p):
+                        todo.append((cid, p, {k: state["cards"][cid].get(k) for k in ("message_id", "posted_at", "poster", "file")}))
+
+    # 2) read them ----------------------------------------------------------------------------------------------
+    print(f"Reading {len(todo)} image(s) with {args.workers} worker(s)...")
+    t0, done = time.time(), 0
+    with Pool(args.workers) as pool:
+        for (cid, path, meta), res in zip(todo, pool.imap(_parse_one, [t[1] for t in todo], chunksize=2)):
+            if res.get("fatal"):
+                sys.exit(res["fatal"])
+            done += 1
+            card = dict(meta)
+            card.update({k: res.get(k) for k in ("name", "team", "season", "totals", "sums", "rows_valid", "problems", "valid")})
+            card["is_card"] = bool(res.get("totals")) and bool(res.get("name"))
+            state["cards"][cid] = card
+            if done % 25 == 0:
+                json.dump(state, open(state_path, "w", encoding="utf-8"))
+                print(f"  {done}/{len(todo)} read  ({(time.time() - t0) / done:.1f}s each)", end="\r", flush=True)
+    json.dump(state, open(state_path, "w", encoding="utf-8"))
+
+    # 3) newest card per player per season -> the file for the website ----------------------------------------
+    latest: dict[tuple, dict] = {}
+    counts = {"images": len(state["cards"]), "not_cards": 0, "cards": 0, "fully_valid": 0}
+    for cid, c in state["cards"].items():
+        if not c.get("is_card") or not c.get("season"):
+            counts["not_cards"] += 1
+            continue
+        counts["cards"] += 1
+        name = c["name"]
+        snapped = False
+        if snapper:
+            name, snapped = snapper.snap(name)
+        key = (name_key(name), c["season"])
+        cur = dict(c, name_raw=c["name"], name=name, name_snapped=snapped, card_id=cid)
+        if key not in latest or (cur["posted_at"] or "") > (latest[key]["posted_at"] or ""):
+            cur["cards_seen"] = latest[key]["cards_seen"] + 1 if key in latest else 1
+            latest[key] = cur
+        else:
+            latest[key]["cards_seen"] += 1
+    out = {"generated": datetime.now(timezone.utc).isoformat(), "channel": args.channel, "counts": counts, "cards": list(latest.values())}
+    counts["fully_valid"] = sum(1 for c in latest.values() if c.get("valid"))
+    counts["players_seasons"] = len(latest)
+    json.dump(out, open(args.out, "w", encoding="utf-8"))
+    print(f"\nDone. {counts['cards']} cards -> {len(latest)} newest-per-player-season "
+          f"({counts['fully_valid']} passed every check, {counts['not_cards']} images were not stat cards).")
+    print(f"Upload this file on the website (Admin > Stat Cards): {args.out}")
+
+
+if __name__ == "__main__":
+    main()
