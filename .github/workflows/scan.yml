@@ -10,7 +10,7 @@ on:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 140
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,7 +34,7 @@ jobs:
         run: |
           NAMES=""
           if [ -f gamertags.txt ]; then NAMES="--names gamertags.txt"; fi
-          nice -n 10 timeout 40m python scan_stat_cards.py --channel "${{ secrets.STATS_CHANNEL_ID }}" $NAMES \
+          nice -n 10 timeout 110m python scan_stat_cards.py --channel "${{ secrets.STATS_CHANNEL_ID }}" $NAMES \
             --max-messages "${{ github.event.inputs.max_messages }}" --workers 2 --out stat_cards.json
       - name: Save progress
         if: always()
