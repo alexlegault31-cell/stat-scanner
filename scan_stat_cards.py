@@ -133,6 +133,33 @@ def _parse_one(path: str):
     return r
 
 
+def build_output(state, snapper, args):
+    """Newest card per player per season -> the file for the website. Called every batch, so a crash loses little."""
+    latest: dict[tuple, dict] = {}
+    counts = {"images": len(state["cards"]), "not_cards": 0, "cards": 0, "fully_valid": 0}
+    for cid, c in state["cards"].items():
+        if not c.get("is_card") or not c.get("season"):
+            counts["not_cards"] += 1
+            continue
+        counts["cards"] += 1
+        name = c["name"]
+        snapped = False
+        if snapper:
+            name, snapped = snapper.snap(name)
+        key = (name_key(name), c["season"])
+        cur = dict(c, name_raw=c["name"], name=name, name_snapped=snapped, card_id=cid)
+        if key not in latest or (cur["posted_at"] or "") > (latest[key]["posted_at"] or ""):
+            cur["cards_seen"] = latest[key]["cards_seen"] + 1 if key in latest else 1
+            latest[key] = cur
+        else:
+            latest[key]["cards_seen"] += 1
+    out = {"generated": datetime.now(timezone.utc).isoformat(), "channel": args.channel, "counts": counts, "cards": list(latest.values())}
+    counts["fully_valid"] = sum(1 for c in latest.values() if c.get("valid"))
+    counts["players_seasons"] = len(latest)
+    json.dump(out, open(args.out, "w", encoding="utf-8"))
+    return counts, latest
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--channel", help="Discord channel ID of the stats channel")
@@ -168,7 +195,7 @@ def main():
         dl = requests.Session()
         pending = []
         print("Reading the channel history...")
-        for msg, atts in iter_attachments(args.token, args.channel, set(state["messages"]), args.max_messages):
+        for msg, atts in iter_attachments(args.token, args.channel, set(), args.max_messages):
             for a in atts:
                 cid = f"{msg['id']}:{a['id']}"
                 if cid in state["cards"] and not args.rescan:
@@ -216,32 +243,13 @@ def main():
             state["cards"][cid] = card
             if done % 25 == 0:
                 json.dump(state, open(state_path, "w", encoding="utf-8"))
-                print(f"  {done}/{len(todo)} read  ({(time.time() - t0) / done:.1f}s each)", end="\r", flush=True)
+                if done % 100 == 0:
+                    build_output(state, snapper, args)      # partial results file, in case the run is cut off
+                print(f"  {done}/{len(todo)} read  ({(time.time() - t0) / done:.1f}s each)", flush=True)
     json.dump(state, open(state_path, "w", encoding="utf-8"))
 
-    # 3) newest card per player per season -> the file for the website ----------------------------------------
-    latest: dict[tuple, dict] = {}
-    counts = {"images": len(state["cards"]), "not_cards": 0, "cards": 0, "fully_valid": 0}
-    for cid, c in state["cards"].items():
-        if not c.get("is_card") or not c.get("season"):
-            counts["not_cards"] += 1
-            continue
-        counts["cards"] += 1
-        name = c["name"]
-        snapped = False
-        if snapper:
-            name, snapped = snapper.snap(name)
-        key = (name_key(name), c["season"])
-        cur = dict(c, name_raw=c["name"], name=name, name_snapped=snapped, card_id=cid)
-        if key not in latest or (cur["posted_at"] or "") > (latest[key]["posted_at"] or ""):
-            cur["cards_seen"] = latest[key]["cards_seen"] + 1 if key in latest else 1
-            latest[key] = cur
-        else:
-            latest[key]["cards_seen"] += 1
-    out = {"generated": datetime.now(timezone.utc).isoformat(), "channel": args.channel, "counts": counts, "cards": list(latest.values())}
-    counts["fully_valid"] = sum(1 for c in latest.values() if c.get("valid"))
-    counts["players_seasons"] = len(latest)
-    json.dump(out, open(args.out, "w", encoding="utf-8"))
+    # 3) final file ----------------------------------------------------------------------------------------------
+    counts, latest = build_output(state, snapper, args)
     print(f"\nDone. {counts['cards']} cards -> {len(latest)} newest-per-player-season "
           f"({counts['fully_valid']} passed every check, {counts['not_cards']} images were not stat cards).")
     print(f"Upload this file on the website (Admin > Stat Cards): {args.out}")
