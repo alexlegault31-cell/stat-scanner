@@ -35,7 +35,7 @@ jobs:
           NAMES=""
           if [ -f gamertags.txt ]; then NAMES="--names gamertags.txt"; fi
           nice -n 10 timeout 110m python scan_stat_cards.py --channel "${{ secrets.STATS_CHANNEL_ID }}" $NAMES \
-            --max-messages "${{ github.event.inputs.max_messages }}" --workers 2 --out stat_cards.json
+            --max-messages "${{ github.event.inputs.max_messages }}" --workers "$(nproc)" --out stat_cards.json
       - name: Save progress
         if: always()
         uses: actions/cache/save@v4
