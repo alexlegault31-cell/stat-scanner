@@ -36,7 +36,9 @@ def squash(s: str) -> str:
     """Spelling used only to compare names: OCR mixes up I/l/1/| and O/0, and spaces. Punctuation is kept, so
     'TorVechkin' and 'TorVechkin-' stay different people."""
     s = (s or "").lower()
-    s = s.replace("|", "i").replace("l", "i").replace("1", "i").replace("0", "o")
+    for ch in "|]![)(}{\u00a6":      # brackets and bars are never in a gamertag: they are a misread capital I
+        s = s.replace(ch, "i")
+    s = s.replace("l", "i").replace("1", "i").replace("0", "o")
     return re.sub(r"\s+", "", s)
 
 
