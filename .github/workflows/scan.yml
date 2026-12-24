@@ -5,12 +5,12 @@ on:
     inputs:
       max_messages:
         description: "Messages to scan (0 = whole channel; use 300 for a test)"
-        default: "300"
+        default: "0"
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 345
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,15 +21,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tesseract-ocr
           pip install -r requirements.txt
+      - name: Restore progress from the last run
+        uses: actions/cache/restore@v4
+        with:
+          path: scan_work
+          key: scan-work-none
+          restore-keys: scan-work-
       - name: Scan the channel
+        continue-on-error: true
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
         run: |
           NAMES=""
           if [ -f gamertags.txt ]; then NAMES="--names gamertags.txt"; fi
-          python scan_stat_cards.py --channel "${{ secrets.STATS_CHANNEL_ID }}" $NAMES \
-            --max-messages "${{ github.event.inputs.max_messages }}" --workers 3 --out stat_cards.json
-      - uses: actions/upload-artifact@v4
+          nice -n 10 timeout 300m python scan_stat_cards.py --channel "${{ secrets.STATS_CHANNEL_ID }}" $NAMES \
+            --max-messages "${{ github.event.inputs.max_messages }}" --workers 2 --out stat_cards.json
+      - name: Save progress
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: scan_work
+          key: scan-work-${{ github.run_id }}
+      - name: Keep the results file
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: stat_cards
           path: stat_cards.json
+          if-no-files-found: warn
