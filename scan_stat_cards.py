@@ -121,7 +121,51 @@ def iter_attachments(token, channel, seen_msgs, max_messages):
 
 
 # ------------------------------------------------------------------------------------------------------- parsing
+def _dims(path: str):
+    """(width, height) from the file header only, without decoding the picture. None if unknown."""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            head = f.read(26)
+            if head[:8] == b"\x89PNG\r\n\x1a\n":
+                return struct.unpack(">II", head[16:24])
+            if head[:2] == b"\xff\xd8":
+                f.seek(2)
+                while True:
+                    b = f.read(1)
+                    while b and b != b"\xff":
+                        b = f.read(1)
+                    m = f.read(1)
+                    while m == b"\xff":
+                        m = f.read(1)
+                    if not m:
+                        return None
+                    if m[0] in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        h, w = struct.unpack(">HH", f.read(7)[3:7])
+                        return w, h
+                    ln = struct.unpack(">H", f.read(2))[0]
+                    f.seek(ln - 2, 1)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _limit_memory():
+    """Worker start-up: a runaway picture raises MemoryError (caught per image) instead of freezing the whole machine."""
+    try:
+        import resource
+        cap = 2500 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+    except Exception:  # noqa: BLE001 -- not available on Windows; the size check below still applies
+        pass
+
+
 def _parse_one(path: str):
+    d = _dims(path)
+    if d and (d[0] * d[1] > 12_000_000 or d[0] > 5000 or d[1] > 5000):
+        return {"valid": False, "problems": [f"skipped: picture is {d[0]}x{d[1]}, too big to be a stat card"], "totals": {}}
+    if os.path.getsize(path) > 12 * 1024 * 1024:
+        return {"valid": False, "problems": ["skipped: file too large to be a stat card"], "totals": {}}
     import cardreader
     try:
         r = cardreader.read_card(path)
@@ -237,7 +281,7 @@ def main():
     import signal
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("Time limit reached: saving what was read so far."))
     try:
-        with Pool(args.workers) as pool:
+        with Pool(args.workers, initializer=_limit_memory) as pool:
             for (cid, path, meta), res in zip(todo, pool.imap(_parse_one, [t[1] for t in todo], chunksize=2)):
                 if res.get("fatal"):
                     sys.exit(res["fatal"])
