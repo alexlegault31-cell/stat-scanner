@@ -61,7 +61,11 @@ def _ocr(img, psm: int = 6) -> str:
         path = f.name
     try:
         cv2.imwrite(path, img)
-        r = subprocess.run([exe, path, "-", "--psm", str(psm)], capture_output=True, text=True)
+        env = dict(os.environ, OMP_THREAD_LIMIT="1")    # one thread per Tesseract: several at once otherwise fight over the cores
+        try:
+            r = subprocess.run([exe, path, "-", "--psm", str(psm)], capture_output=True, text=True, env=env, timeout=40)
+        except subprocess.TimeoutExpired:
+            return ""                                   # a stuck read counts as "name/season not read", never hangs the scan
         return r.stdout
     finally:
         try:
